@@ -1,0 +1,4 @@
+-r requirements-03-dub-speaker-labels.txt
+
+# Voice-cloning backend deps are intentionally not pinned yet.
+# Candidate backends: F5-TTS, CosyVoice, or another local cloning model.

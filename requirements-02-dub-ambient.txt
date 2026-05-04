@@ -1,0 +1,3 @@
+-r requirements-01-dub-lean.txt
+demucs==4.0.1
+torchcodec

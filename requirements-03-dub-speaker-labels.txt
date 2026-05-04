@@ -1,0 +1,4 @@
+-r requirements-02-dub-ambient.txt
+
+# Optional stronger diarization mode:
+# pyannote.audio
