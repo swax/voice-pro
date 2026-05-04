@@ -1,0 +1,5 @@
+faster-whisper==1.1.0
+edge-tts==7.2.8
+deep-translator==1.11.4
+pysubs2==1.8.1
+pydub==0.25.1

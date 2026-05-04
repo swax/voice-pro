@@ -126,6 +126,7 @@ celerybeat.pid
 # Environments
 .env
 .venv
+.venv*/
 env/
 venv/
 ENV/
@@ -165,6 +166,7 @@ cython_debug/
 *.c
 /chunks
 /workspace
+/samples/
 /installer_files
 /model/rvc-model
 /model/faster-whisper
