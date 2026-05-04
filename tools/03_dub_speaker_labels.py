@@ -43,6 +43,11 @@ class SpeakerDubConfig(DubConfig):
     min_speakers: int
     max_speakers: int
     cluster_min_score: float
+    speechbrain_model: str
+    speechbrain_device: str | None
+    embedding_window_ms: int
+    embedding_hop_ms: int
+    embedding_min_ms: int
     speaker_voices: list[str]
     reference_padding_ms: int
     max_reference_seconds: float
@@ -140,8 +145,43 @@ def crop_event_audio(
     return vocal_audio[start:end]
 
 
+def split_audio_windows(segment: AudioSegment, window_ms: int, hop_ms: int) -> list[AudioSegment]:
+    if window_ms <= 0 or len(segment) <= window_ms:
+        return [segment]
+
+    hop_ms = max(1, hop_ms)
+    windows = [segment[start : start + window_ms] for start in range(0, len(segment) - window_ms + 1, hop_ms)]
+    if not windows:
+        return [segment]
+
+    last_start = len(segment) - window_ms
+    if last_start > 0 and last_start - ((len(windows) - 1) * hop_ms) > hop_ms // 2:
+        windows.append(segment[last_start:])
+    return windows
+
+
 def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-8))
+
+
+def stable_speaker_names(labels: np.ndarray) -> list[str]:
+    label_map: dict[int, int] = {}
+    names: list[str] = []
+    for raw_label in labels:
+        label = int(raw_label)
+        if label not in label_map:
+            label_map[label] = len(label_map)
+        names.append(f"SPEAKER_{label_map[label]:02d}")
+    return names
+
+
+def centroid_scores(vectors: np.ndarray, labels: np.ndarray) -> list[float | None]:
+    centroid_map: dict[int, np.ndarray] = {}
+    for label in sorted(set(int(item) for item in labels)):
+        members = vectors[labels == label]
+        centroid_map[label] = normalize_vector(members.mean(axis=0))
+
+    return [cosine_similarity(vector, centroid_map[int(label)]) for vector, label in zip(vectors, labels)]
 
 
 def farthest_first_init(vectors: np.ndarray, k: int) -> np.ndarray:
@@ -237,21 +277,88 @@ def assign_speakers_by_embeddings(
 
     vectors = np.stack(embeddings, axis=0)
     labels, score = choose_speaker_clusters(vectors, config)
+    event_scores = centroid_scores(vectors, labels)
+    return stable_speaker_names(labels), score, event_scores
 
-    centroids = []
-    event_scores: list[float | None] = []
-    for label in sorted(set(int(item) for item in labels)):
-        members = vectors[labels == label]
-        centroids.append(normalize_vector(members.mean(axis=0)))
-    centroid_map = {
-        label: centroids[index] for index, label in enumerate(sorted(set(int(item) for item in labels)))
-    }
 
-    for vector, label in zip(vectors, labels):
-        event_scores.append(cosine_similarity(vector, centroid_map[int(label)]))
+def speechbrain_classifier(config: SpeakerDubConfig):
+    try:
+        import torch
+        import torchaudio
 
-    names = [f"SPEAKER_{int(label):02d}" for label in labels]
-    return names, score, event_scores
+        if not hasattr(torchaudio, "list_audio_backends"):
+            torchaudio.list_audio_backends = lambda: ["soundfile"]
+
+        from speechbrain.inference.speaker import EncoderClassifier
+    except ImportError as exc:
+        raise SystemExit(
+            "speechbrain is not installed. Install stage 03 requirements or use "
+            "`--speaker-method embeddings`."
+        ) from exc
+
+    device = config.speechbrain_device
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    savedir = config.output_dir / "models" / "speechbrain-ecapa"
+    print(
+        f"Loading SpeechBrain speaker embedding model {config.speechbrain_model!r} on {device}...",
+        flush=True,
+    )
+    classifier = EncoderClassifier.from_hparams(
+        source=config.speechbrain_model,
+        savedir=str(savedir),
+        run_opts={"device": device},
+    )
+    return classifier, torch
+
+
+def speechbrain_embedding(
+    classifier: Any,
+    torch_module: Any,
+    segment: AudioSegment,
+    config: SpeakerDubConfig,
+) -> np.ndarray:
+    window_embeddings: list[np.ndarray] = []
+    for window in split_audio_windows(segment, config.embedding_window_ms, config.embedding_hop_ms):
+        samples = audio_samples(window)
+        min_samples = int(16000 * max(0, config.embedding_min_ms) / 1000)
+        if samples.size == 0:
+            samples = np.zeros(max(1, min_samples), dtype=np.float32)
+        elif samples.size < min_samples:
+            repeats = int(math.ceil(min_samples / samples.size))
+            samples = np.tile(samples, repeats)[:min_samples]
+
+        wav = torch_module.from_numpy(samples).float().unsqueeze(0).to(classifier.device)
+        with torch_module.inference_mode():
+            embedding = classifier.encode_batch(wav).squeeze().detach().cpu().numpy()
+        window_embeddings.append(normalize_vector(embedding))
+
+    return normalize_vector(np.median(np.stack(window_embeddings, axis=0), axis=0))
+
+
+def assign_speakers_by_speechbrain(
+    source_events: list[pysubs2.SSAEvent],
+    vocal_stem: Path,
+    config: SpeakerDubConfig,
+) -> tuple[list[str], float, list[float | None]]:
+    classifier, torch_module = speechbrain_classifier(config)
+    vocal_audio = AudioSegment.from_file(vocal_stem).set_channels(1).set_frame_rate(16000)
+
+    embeddings: list[np.ndarray] = []
+    for index, event in enumerate(source_events, start=1):
+        clip = crop_event_audio(vocal_audio, event, config.reference_padding_ms)
+        embedding = speechbrain_embedding(classifier, torch_module, clip, config)
+        embeddings.append(embedding)
+        print(
+            f"  embedded event {index:02}: {event.start / 1000:.2f}-{event.end / 1000:.2f}s",
+            flush=True,
+        )
+
+    vectors = np.stack(embeddings, axis=0)
+    labels, score = choose_speaker_clusters(vectors, config)
+    event_scores = centroid_scores(vectors, labels)
+    return stable_speaker_names(labels), score, event_scores
 
 
 def assign_speakers_by_pyannote(
@@ -407,6 +514,24 @@ def export_speaker_artifacts(
     }
     map_path = work_dir / "speaker_map.json"
     map_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    review_lines = ["index\tstart_ms\tend_ms\tspeaker\tscore\tsource_text\ttarget_text"]
+    for turn in turns:
+        score = "" if turn.score is None else f"{turn.score:.4f}"
+        review_lines.append(
+            "\t".join(
+                [
+                    str(turn.index),
+                    str(turn.start),
+                    str(turn.end),
+                    turn.speaker,
+                    score,
+                    normalize_subtitle_text(turn.source_text),
+                    normalize_subtitle_text(turn.target_text),
+                ]
+            )
+        )
+    (work_dir / "speaker_review.tsv").write_text("\n".join(review_lines) + "\n", encoding="utf-8")
     return map_path
 
 
@@ -494,6 +619,8 @@ def assign_speakers(
         return ["SPEAKER_00" for _ in source_events], -1.0, [None for _ in source_events]
     if config.speaker_method == "pyannote":
         return assign_speakers_by_pyannote(source_events, asr_audio, work_dir, config)
+    if config.speaker_method == "speechbrain":
+        return assign_speakers_by_speechbrain(source_events, vocal_stem, config)
     return assign_speakers_by_embeddings(source_events, vocal_stem, config)
 
 
@@ -598,9 +725,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--background-gain", default=0.0, type=float, help="no_vocals gain in dB before mixing.")
     parser.add_argument(
         "--speaker-method",
-        choices=["embeddings", "pyannote", "none"],
+        choices=["speechbrain", "embeddings", "pyannote", "none"],
         default="embeddings",
-        help="Speaker assignment method. embeddings is local and experimental.",
+        help="Speaker assignment method. speechbrain is stronger but downloads model weights.",
     )
     parser.add_argument("--num-speakers", type=int, help="Known number of speakers.")
     parser.add_argument("--min-speakers", default=1, type=int, help="Minimum speakers when estimating.")
@@ -611,6 +738,11 @@ def parse_args() -> argparse.Namespace:
         type=float,
         help="Fallback to one speaker below this silhouette score when min-speakers allows it.",
     )
+    parser.add_argument("--speechbrain-model", default="speechbrain/spkrec-ecapa-voxceleb")
+    parser.add_argument("--speechbrain-device", help="SpeechBrain device override, for example cpu or cuda.")
+    parser.add_argument("--embedding-window-ms", default=2400, type=int)
+    parser.add_argument("--embedding-hop-ms", default=1200, type=int)
+    parser.add_argument("--embedding-min-ms", default=1000, type=int)
     parser.add_argument("--reference-padding-ms", default=80, type=int)
     parser.add_argument("--max-reference-seconds", default=20.0, type=float)
     parser.add_argument("--write-event-clips", action="store_true")
@@ -650,6 +782,11 @@ def main() -> int:
         min_speakers=args.min_speakers,
         max_speakers=args.max_speakers,
         cluster_min_score=args.cluster_min_score,
+        speechbrain_model=args.speechbrain_model,
+        speechbrain_device=args.speechbrain_device,
+        embedding_window_ms=args.embedding_window_ms,
+        embedding_hop_ms=args.embedding_hop_ms,
+        embedding_min_ms=args.embedding_min_ms,
         speaker_voices=parse_voice_list(args.speaker_voices),
         reference_padding_ms=args.reference_padding_ms,
         max_reference_seconds=args.max_reference_seconds,

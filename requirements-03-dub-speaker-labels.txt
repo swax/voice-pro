@@ -1,4 +1,6 @@
 -r requirements-02-dub-ambient.txt
 
+speechbrain==1.0.3
+
 # Optional stronger diarization mode:
 # pyannote.audio

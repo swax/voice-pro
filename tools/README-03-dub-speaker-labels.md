@@ -19,10 +19,11 @@ It keeps the same audio path as `tools/02_dub_ambient.py`:
 7. Generate per-speaker Edge-TTS audio and mix it with the `no_vocals` stem.
 8. Replace the video's audio.
 
-The default `--speaker-method embeddings` is fully local and lightweight. It is
-not true production diarization; it computes simple voice-ish spectral features
-from each ASR turn and clusters similar turns. Use it to inspect buckets and
-reference clips before wiring a real voice-cloning TTS path.
+`--speaker-method speechbrain` uses SpeechBrain ECAPA speaker embeddings and is
+the better local bucketing path for cloned-voice prep. It may download model
+weights from Hugging Face on the first run. The fallback `--speaker-method
+embeddings` is lighter and fully local, but it only computes simple spectral
+features from each ASR turn.
 
 Shared extraction, Demucs, ASR, translation, TTS, mixing, and muxing helpers
 live in `tools/dub_utils.py`.
@@ -43,6 +44,12 @@ Hugging Face, and pass `--speaker-method pyannote --hf-token ...`.
 .venv-dub/bin/python tools/03_dub_speaker_labels.py samples/test_a.mp4 samples/test_b.mp4 --source-language ja --target-language en --model small --compute-type int8 --demucs-device cpu --overwrite
 ```
 
+Use the improved speaker embedding backend:
+
+```bash
+.venv-dub/bin/python tools/03_dub_speaker_labels.py samples/test_a.mp4 samples/test_b.mp4 --source-language ja --target-language en --model small --compute-type int8 --demucs-device cpu --speaker-method speechbrain --num-speakers 2 --overwrite
+```
+
 Try known speaker counts when the automatic cluster estimate is poor:
 
 ```bash
@@ -58,6 +65,7 @@ Assign different stock Edge voices to buckets:
 Outputs are written under `workspace/dub-speakers/`. Useful review files:
 
 - `speaker_map.json`
+- `speaker_review.tsv`
 - `speakers/SPEAKER_00/reference.wav`
 - `*.speaker.ja.srt`
 - `*.speaker.en.srt`
